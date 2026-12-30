@@ -392,19 +392,41 @@ async fn release_metadata(web_base: &str, repo: &str, tag: &str) -> Option<(Stri
     .ok()?
 }
 
+const COMMUNITY_PAGE_SIZE: usize = 100;
+const COMMUNITY_MAX_PAGES: usize = 10;
+
+/// Загружает репозитории со всех страниц поиска GitHub. Лимит Search API — 1000
+/// результатов, то есть не больше 10 страниц по 100. Ошибка любой страницы — ошибка.
+async fn fetch_community_repos(api_base: &str) -> Result<Vec<Value>, String> {
+    let base = api_base.trim_end_matches('/');
+    let mut repos = Vec::new();
+    for page in 1..=COMMUNITY_MAX_PAGES {
+        let query = format!(
+            "{base}/search/repositories?per_page={COMMUNITY_PAGE_SIZE}&page={page}&sort=stars&q=topic%3A{TOPIC}+fork%3Atrue"
+        );
+        let response = crate::net::get_json(&query).await?;
+        let items = response["items"]
+            .as_array()
+            .ok_or("GitHub не вернул список репозиториев")?;
+        let count = items.len();
+        repos.extend(items.iter().cloned());
+        let total = response["total_count"].as_u64();
+        if count < COMMUNITY_PAGE_SIZE
+            || total.is_some_and(|total| (page as u64) * (COMMUNITY_PAGE_SIZE as u64) >= total)
+        {
+            break;
+        }
+    }
+    Ok(repos)
+}
+
 async fn fetch_community_from(
     api_base: &str,
     web_base: &str,
     arch: &str,
 ) -> Result<Vec<Value>, String> {
-    let query = format!(
-        "{}/search/repositories?per_page=60&sort=stars&q=topic%3A{TOPIC}+fork%3Atrue",
-        api_base.trim_end_matches('/')
-    );
-    let response = crate::net::get_json(&query).await?;
-    let repos = response["items"]
-        .as_array()
-        .ok_or("GitHub не вернул список репозиториев")?;
+    let repos = fetch_community_repos(api_base).await?;
+    let mut seen = std::collections::HashSet::new();
     let candidates: Vec<(String, Value)> = repos
         .iter()
         .filter_map(|repo| {
@@ -413,6 +435,9 @@ async fn fetch_community_from(
                 || full.eq_ignore_ascii_case(crate::PLUGINS_REPO)
                 || full.eq_ignore_ascii_case(crate::DEFAULT_REPO)
             {
+                return None;
+            }
+            if !seen.insert(full.to_ascii_lowercase()) {
                 return None;
             }
             let name = repo["name"].as_str()?;
@@ -767,6 +792,361 @@ mod tests {
         let armv7_ids: Vec<_> = armv7.iter().filter_map(|x| x["id"].as_str()).collect();
         assert_eq!(armv7_ids, vec!["lua", "flaky"]);
 
+        server.abort();
+    }
+
+    fn search_repo(owner: &str, name: &str, archived: bool) -> Value {
+        json!({
+            "full_name": format!("{owner}/{name}"),
+            "name": name,
+            "description": "test plugin",
+            "owner": {"login": owner},
+            "stargazers_count": 1,
+            "pushed_at": "2026-12-01T00:00:00Z",
+            "html_url": format!("https://github.com/{owner}/{name}"),
+            "topics": ["yajarvis-plugin"],
+            "archived": archived
+        })
+    }
+
+    #[tokio::test]
+    async fn community_search_loads_all_pages() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let first: Vec<Value> = (0..100)
+            .map(|i| search_repo("alice", &format!("yajarvis-plugin-p{i:03}"), false))
+            .collect();
+        let second: Vec<Value> = (0..2)
+            .map(|i| search_repo("bob", &format!("yajarvis-plugin-s{i}"), false))
+            .collect();
+        let page1 = json!({"total_count": 102, "items": first}).to_string();
+        let page2 = json!({"items": second}).to_string();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let server = {
+            let requests = requests.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let requests = requests.clone();
+                    let page1 = page1.clone();
+                    let page2 = page2.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+                        requests.lock().unwrap().push(path.clone());
+                        let body = if path.contains("page=2") { &page2 } else { &page1 };
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                    });
+                }
+            })
+        };
+
+        let repos = fetch_community_repos(&base).await.unwrap();
+        assert_eq!(repos.len(), 102);
+        assert_eq!(repos[0]["name"], "yajarvis-plugin-p000");
+        assert_eq!(repos[99]["name"], "yajarvis-plugin-p099");
+        assert_eq!(repos[100]["name"], "yajarvis-plugin-s0");
+        assert_eq!(repos[101]["name"], "yajarvis-plugin-s1");
+        let paths = requests.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].contains("per_page=100") && paths[0].contains("page=1"), "{paths:?}");
+        assert!(paths[1].contains("per_page=100") && paths[1].contains("page=2"), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.contains("page=3")), "{paths:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn community_search_stops_on_short_first_page() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let body = json!({
+            "total_count": 3,
+            "items": [
+                search_repo("alice", "yajarvis-plugin-one", false),
+                search_repo("bob", "yajarvis-plugin-two", false),
+                search_repo("carol", "yajarvis-plugin-three", false)
+            ]
+        })
+        .to_string();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let server = {
+            let requests = requests.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let requests = requests.clone();
+                    let body = body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+                        requests.lock().unwrap().push(path);
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                    });
+                }
+            })
+        };
+
+        let repos = fetch_community_repos(&base).await.unwrap();
+        assert_eq!(repos.len(), 3);
+        let paths = requests.lock().unwrap().clone();
+        assert_eq!(paths.len(), 1, "{paths:?}");
+        assert!(paths[0].contains("per_page=100") && paths[0].contains("page=1"), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.contains("page=2")), "{paths:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn community_catalog_includes_plugins_from_the_second_page() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let archived: Vec<Value> = (0..100)
+            .map(|i| search_repo("alice", &format!("yajarvis-plugin-old{i:03}"), true))
+            .collect();
+        let page1 = json!({"total_count": 101, "items": archived}).to_string();
+        let page2 = json!({"items": [search_repo("bob", "yajarvis-plugin-page2", false)]}).to_string();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let server = {
+            let requests = requests.clone();
+            let base = base.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let requests = requests.clone();
+                    let page1 = page1.clone();
+                    let page2 = page2.clone();
+                    let base_url = base.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+                        requests.lock().unwrap().push(path.clone());
+                        let reply = if path.starts_with("/search/repositories") {
+                            let body = if path.contains("page=2") { &page2 } else { &page1 };
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if path == "/bob/yajarvis-plugin-page2/releases/latest" {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {base_url}/bob/yajarvis-plugin-page2/releases/tag/v1.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                        } else if path == "/bob/yajarvis-plugin-page2/releases/download/v1.0/jarvis-plugin.zip" {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {base_url}/cdn/lua.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                        } else if path == "/cdn/lua.zip" {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 4321\r\nConnection: close\r\n\r\n".to_string()
+                        } else if path == "/bob/yajarvis-plugin-page2/raw/refs/tags/v1.0/plugin.json" {
+                            let manifest = json!({"id": "page2", "name": "Плагин со второй страницы", "version": "1.0.0"}).to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}",
+                                manifest.len()
+                            )
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        };
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                    });
+                }
+            })
+        };
+
+        let items = fetch_community_from(&base, &base, "arm64").await.unwrap();
+        let ids: Vec<_> = items.iter().filter_map(|x| x["id"].as_str()).collect();
+        assert_eq!(ids, vec!["page2"]);
+        assert_eq!(items[0]["name"], "Плагин со второй страницы");
+        assert_eq!(items[0]["release_tag"], "v1.0");
+        assert_eq!(items[0]["size"], 4321);
+        let paths = requests.lock().unwrap().clone();
+        let search: Vec<_> = paths
+            .iter()
+            .filter(|p| p.starts_with("/search/repositories"))
+            .collect();
+        assert_eq!(search.len(), 2, "{search:?}");
+        assert!(search[0].contains("per_page=100") && search[0].contains("page=1"), "{search:?}");
+        assert!(search[1].contains("per_page=100") && search[1].contains("page=2"), "{search:?}");
+        assert!(!paths.iter().any(|p| p.contains("page=3")), "{paths:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn community_catalog_deduplicates_repos_across_pages() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let mut first: Vec<Value> = (0..99)
+            .map(|i| search_repo("alice", &format!("yajarvis-plugin-old{i:03}"), true))
+            .collect();
+        first.push(search_repo("bob", "yajarvis-plugin-dup", false));
+        let page1 = json!({"total_count": 101, "items": first}).to_string();
+        let duplicate = search_repo("BOB", "yajarvis-plugin-dup", false);
+        let page2 = json!({"items": [duplicate]}).to_string();
+
+        let server = {
+            let base = base.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let page1 = page1.clone();
+                    let page2 = page2.clone();
+                    let base_url = base.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+                        let reply = if path.starts_with("/search/repositories") {
+                            let body = if path.contains("page=2") { &page2 } else { &page1 };
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if path == "/bob/yajarvis-plugin-dup/releases/latest" {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {base_url}/bob/yajarvis-plugin-dup/releases/tag/v1.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                        } else if path == "/bob/yajarvis-plugin-dup/releases/download/v1.0/jarvis-plugin.zip" {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nLocation: {base_url}/cdn/dup.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                        } else if path == "/cdn/dup.zip" {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nConnection: close\r\n\r\n".to_string()
+                        } else if path == "/bob/yajarvis-plugin-dup/raw/refs/tags/v1.0/plugin.json" {
+                            let manifest = json!({"id": "dup", "name": "Дубль", "version": "1.0.0"}).to_string();
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}",
+                                manifest.len()
+                            )
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        };
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                    });
+                }
+            })
+        };
+
+        let items = fetch_community_from(&base, &base, "arm64").await.unwrap();
+        let ids: Vec<_> = items.iter().filter_map(|x| x["id"].as_str()).collect();
+        assert_eq!(ids, vec!["dup"]);
+        assert_eq!(items[0]["repo"], "bob/yajarvis-plugin-dup");
+        assert_eq!(items[0]["name"], "Дубль");
+        assert_eq!(items[0]["size"], 1234);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn community_search_error_on_later_page_fails_the_catalog() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let archived: Vec<Value> = (0..100)
+            .map(|i| search_repo("alice", &format!("yajarvis-plugin-old{i:03}"), true))
+            .collect();
+        let page1 = json!({"total_count": 102, "items": archived}).to_string();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let server = {
+            let requests = requests.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else { break };
+                    let requests = requests.clone();
+                    let page1 = page1.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .to_string();
+                        requests.lock().unwrap().push(path.clone());
+                        let reply = if path.contains("page=2") {
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page1}",
+                                page1.len()
+                            )
+                        };
+                        let _ = sock.write_all(reply.as_bytes()).await;
+                    });
+                }
+            })
+        };
+
+        let error = fetch_community_repos(&base).await.unwrap_err();
+        assert_eq!(error, "GitHub ответил 500");
+        let error = fetch_community_from(&base, &base, "arm64").await.unwrap_err();
+        assert_eq!(error, "GitHub ответил 500");
+        let paths = requests.lock().unwrap().clone();
+        assert!(!paths.iter().any(|p| p.contains("page=3")), "{paths:?}");
         server.abort();
     }
 }

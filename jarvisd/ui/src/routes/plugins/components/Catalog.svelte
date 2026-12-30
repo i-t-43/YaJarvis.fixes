@@ -3,6 +3,7 @@
   import { installConnectionPlugin, refreshConnectionCatalog, updateConnectionPlugin, updateConnectionPlugins, uploadConnectionPlugin } from "#state/connections.js";
   import { icon, plural } from "#helpers/core.js";
   import { matchesPlugin } from "#helpers/pluginSearch.js";
+  import { catalogShows, sortCatalog } from "#helpers/pluginCatalog.js";
   import { plIcon, plSize } from "#state/plugins.js";
   import PluginName from "./PluginName.svelte";
 
@@ -39,20 +40,16 @@
       if (source === "installed" && !x.inst) return false;
       if (category && (x.category || "other") !== category) return false;
       if (type && !typesOf(x).includes(type)) return false;
+      if (!catalogShows(plugin, { category, sort })) return false;
       return matchesPlugin(plugin, query);
     });
-    const by = {
-      popular: (a, b) => (Number(b.x.stars) || 0) - (Number(a.x.stars) || 0),
-      installed: (a, b) => Number(Boolean(b.x.inst)) - Number(Boolean(a.x.inst)) || (Number(b.x.stars) || 0) - (Number(a.x.stars) || 0),
-      fresh: (a, b) => String(b.x.updated || "").localeCompare(String(a.x.updated || "")),
-      name: (a, b) => a.name.localeCompare(b.name, "ru"),
-    }[sort];
-    return list.sort((a, b) => by(a, b) || a.name.localeCompare(b.name, "ru"));
+    return sortCatalog(list, sort);
   });
   // Функции — второй шаг после категории: только те, что в ней есть, и только если есть из чего выбирать.
   let shownTypes = $derived(category ? types.filter(([id]) => id === type || (catalog?.plugins || []).some((plugin) =>
     (plugin.x.category || "other") === category && typesOf(plugin.x).includes(id))) : []);
   let installedCount = $derived((catalog?.plugins || []).filter((plugin) => plugin.x.inst).length);
+  let hasPlugins = $derived((catalog?.plugins || []).length > 0);
   let loading = $derived(!catalog || (!catalog.officialReady && !catalog.officialError));
 
   async function run(key, action) {
@@ -163,7 +160,7 @@
         {/if}
       </div>
     {:else}
-      <p class="muted">{loading ? "Загружаю каталог…" : query || category || type || source !== "all" ? "Ничего не найдено." : "Каталог пуст."}</p>
+      <p class="muted">{loading ? "Загружаю каталог…" : query || category || type || source !== "all" || hasPlugins ? "Ничего не найдено." : "Каталог пуст."}</p>
     {/each}
   </div>
 </section>
